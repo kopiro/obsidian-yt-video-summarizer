@@ -1,12 +1,14 @@
 import { Editor, MarkdownView, Notice, Plugin } from 'obsidian';
 import { PluginSettings, TranscriptResponse } from './types';
 
-import { GeminiService } from './services/gemini';
-import { SettingsTab } from './settings';
-import { StorageService } from './services/storage';
+import { SettingsTab } from './ui/settings';
 import { YouTubeService } from './services/youtube';
-import { YouTubeURLModal } from './modals/youtube-url';
+import { YouTubeURLModal } from './ui/modals/youtube-url';
+import { CustomPromptModal } from './ui/modals/CustomPromptModal';
 import { PromptService } from './services/prompt';
+import { SettingsManager } from './services/settingsManager';
+import { ProvidersFactory } from './services/providers/providersFactory';
+import { AIModelProvider } from './types';
 
 /**
  * Represents the YouTube Summarizer Plugin.
@@ -15,10 +17,9 @@ import { PromptService } from './services/prompt';
  */
 export class YouTubeSummarizerPlugin extends Plugin {
 	settings: PluginSettings;
-	private storageService: StorageService;
 	private youtubeService: YouTubeService;
 	private promptService: PromptService;
-	private geminiService: GeminiService;
+	private provider: AIModelProvider | null = null;
 	private isProcessing = false;
 
 	/**
@@ -39,28 +40,32 @@ export class YouTubeSummarizerPlugin extends Plugin {
 		}
 	}
 
+	public async saveData(data: any): Promise<void> {
+		await super.saveData(data);
+		await this.initializeServices();
+	}
+
 	/**
 	 * Initializes the plugin services.
 	 * This method creates instances of the required services and loads the plugin settings.
 	 * @returns {Promise<void>} A promise that resolves when the services are initialized.
 	 * @throws {Error} Throws an error if the services cannot be initialized.
 	 */
-	private async initializeServices(): Promise<void> {
-		// Initialize storage service
-		this.storageService = new StorageService(this);
-		await this.storageService.loadData();
-
+	public async initializeServices(): Promise<void> {
+		// Initialize settings manager
+		this.settings = new SettingsManager(this);
+		await this.settings.loadSettings();
 		// Initialize youtube service
 		this.youtubeService = new YouTubeService();
 
-		// Load settings
-		this.settings = await this.storageService.getSettings();
-
 		// Initialize prompt service
-		this.promptService = new PromptService(this.settings.customPrompt);
+		this.promptService = new PromptService(this.settings.getCustomPrompt());
 
-		// Initialize gemini service
-		this.geminiService = new GeminiService(this.settings);
+		// Initialize AI provider
+		const selectedModel = this.settings.getSelectedModel();
+		if (selectedModel) {
+			this.provider = ProvidersFactory.createProvider(selectedModel, this.settings.getMaxTokens(), this.settings.getTemperature());
+		}
 	}
 
 	/**
@@ -91,6 +96,7 @@ export class YouTubeSummarizerPlugin extends Plugin {
 					}
 				} catch (error) {
 					new Notice(`Failed to process video: ${error.message}`);
+					console.error('Failed to process video:', error);
 				}
 			},
 		});
@@ -106,35 +112,24 @@ export class YouTubeSummarizerPlugin extends Plugin {
 						selectedText &&
 						YouTubeService.isYouTubeUrl(selectedText)
 					) {
-						await this.summarizeVideo(selectedText, editor);
+						new CustomPromptModal(this.app, async (customPrompt) => {
+							await this.summarizeVideo(selectedText, editor, customPrompt);
+						}).open();
 					} else if (selectedText) {
 						new Notice('Selected text is not a valid YouTube URL');
 					} else {
 						new YouTubeURLModal(this.app, async (url) => {
-							await this.summarizeVideo(url, editor);
+							new CustomPromptModal(this.app, async (customPrompt) => {
+								await this.summarizeVideo(url, editor, customPrompt);
+							}).open();
 						}).open();
 					}
 				} catch (error) {
 					new Notice(`Failed to process video: ${error.message}`);
+					console.error('Failed to process video:', error);
 				}
 			},
 		});
-	}
-
-	/**
-	 * Updates the plugin settings.
-	 * This method updates the settings in the storage service and reinitializes the Gemini service.
-	 * @param settings The new settings to be applied.
-	 * @returns {Promise<void>} A promise that resolves when the settings are updated.
-	 */
-	async updateSettings(settings: Partial<PluginSettings>): Promise<void> {
-		// Update settings in storage service
-		await this.storageService.updateSettings(settings);
-		this.settings = await this.storageService.getSettings();
-
-		// Reinitializes the Gemini service
-		this.geminiService = new GeminiService(this.settings);
-		this.promptService = new PromptService(this.settings.customPrompt);
 	}
 
 	/**
@@ -143,7 +138,7 @@ export class YouTubeSummarizerPlugin extends Plugin {
 	 * @param view - The active markdown view where the summary will be inserted.
 	 * @returns {Promise<void>} A promise that resolves when the video is summarized.
 	 */
-	private async summarizeVideo(url: string, editor: Editor): Promise<void> {
+	private async summarizeVideo(url: string, editor: Editor, customPrompt?: string): Promise<void> {
 		// Check if a video is already being processed
 		if (this.isProcessing) {
 			new Notice('Already processing a video, please wait...');
@@ -152,64 +147,79 @@ export class YouTubeSummarizerPlugin extends Plugin {
 
 		try {
 			this.isProcessing = true;
-			// Ensure the Gemini API key is set
-			if (!this.settings.geminiApiKey) {
+			// Get the selected model
+			const selectedModel = this.settings.getSelectedModel();
+
+			if (!selectedModel) {
+				new Notice('No AI model selected. Please select a model in the plugin settings.');
+				return;
+			}
+
+			// Check if the selected model's provider has an API key
+			if (!selectedModel.provider.apiKey) {
 				new Notice(
-					'Gemini API key is missing. Please set it in the plugin settings.'
+					`${selectedModel.provider.name} API key is missing. Please set it in the plugin settings.`
 				);
+				return;
+			}
+
+			if (!this.provider) {
+				new Notice('AI provider not initialized. Please check your settings.');
 				return;
 			}
 
 			// Fetch the video transcript
 			new Notice('Fetching video transcript...');
-			const transcript = await this.youtubeService.fetchTranscript(url);
-			// const thumbnailUrl = YouTubeService.getThumbnailUrl(
-			// 	transcript.videoId
-			// );
+			let transcript: TranscriptResponse;
+			try {
+				transcript = await this.youtubeService.fetchTranscript(url);
+			} catch (error) {
+				new Notice(`Error: ${error.message}`);
+				return;
+			}
 
 			//Build the prompt for LLM
-			const prompt = this.promptService.buildPrompt(
-				transcript.lines.map((line) => line.text).join(' ')
-			);
-			// Generate the summary using Gemini service
+			const prompt = this.buildPrompt(transcript.lines.map((line) => line.text).join(' '), customPrompt);
+			// Generate the summary using the provider
 			new Notice('Generating summary...');
-			const geminiSummary = await this.geminiService.summarize(prompt);
+			let summary: string;
+			try {
+				summary = await this.provider.summarizeVideo(transcript.videoId, prompt);
+			} catch (error) {
+				new Notice(`Error: ${error.message}`);
+				console.error('Failed to generate summary:', error);
+				return;
+			}
 
 			// Create the summary content
-			const summary = this.generateSummary(
-				transcript,
-				url,
-				geminiSummary
-			);
+			const content = this.generateSummary(transcript.videoId, summary);
 
 			// Insert the summary into the markdown view
-			editor.replaceSelection(summary);
+			editor.replaceSelection(content);
 			new Notice('Summary generated successfully!');
 		} catch (error) {
 			new Notice(`Error: ${error.message}`);
+			console.error('Summary generation failed:', error);
 		} finally {
 			// Reset the processing flag
 			this.isProcessing = false;
 		}
 	}
 
-	/**
-	 * Generates a summary string based on the provided transcript, thumbnail URL, video URL, and Gemini summary.
-	 *
-	 * @param transcript - The transcript response containing the title and author.
-	 * @param thumbnailUrl - The URL of the thumbnail image.
-	 * @param url - The URL of the video.
-	 * @param summaryText - The Gemini response containing the summary, key points, technical terms, and conclusion.
-	 * @returns A formatted summary string.
-	 */
-	private generateSummary(
-		transcript: TranscriptResponse,
-		url: string,
-		summaryText: string
-	): string {
-		const iframeCode = `<iframe src="https://www.youtube.com/embed/${transcript.videoId}?feature=oembed" height="113" width="200" allowfullscreen="" allow="fullscreen" style="aspect-ratio: 1.76991 / 1; width: 100%; height: 100%;"></iframe>`;
-		const summaryParts = [`${iframeCode}`, summaryText];
-		return summaryParts.join('\n');
+	private buildPrompt(transcriptText: string, customPrompt?: string): string {
+		if (!customPrompt || !customPrompt.trim()) {
+			return this.promptService.buildPrompt(transcriptText);
+		}
+
+		const promptService = new PromptService(
+			`${this.settings.getCustomPrompt()}\n\nAdditional instructions:\n${customPrompt.trim()}`
+		);
+		return promptService.buildPrompt(transcriptText);
+	}
+
+	private generateSummary(videoId: string, summaryText: string): string {
+		const iframe = `<iframe src="https://www.youtube.com/embed/${videoId}?feature=oembed" height="113" width="200" allowfullscreen="" allow="fullscreen" style="aspect-ratio: 1.76991 / 1; width: 100%; height: 100%;"></iframe>`;
+		return [iframe, summaryText].join('\n');
 	}
 }
 
